@@ -1,9 +1,9 @@
 (defsystem "optimize-backend-simplex"
-  :version "0.1.0"
+  :version "0.1.1"
   :description "optimize-protocol backend: exact rational simplex for linear problems, pure Lisp"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "optimize-protocol" "0.1.0"))
+  :depends-on ((:version "optimize-protocol" "0.2.0"))
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -11,7 +11,7 @@
   :in-order-to ((test-op (test-op "optimize-backend-simplex/tests"))))
 
 (defsystem "optimize-backend-simplex/tests"
-  :version "0.1.0"
+  :version "0.1.1"
   :description "Tests of optimize-backend-simplex, and the optimize-protocol conformance suite on it"
   :author "Nikolai Matiushev"
   :license "MIT"
