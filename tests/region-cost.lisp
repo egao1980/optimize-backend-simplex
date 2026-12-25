@@ -5,8 +5,9 @@
 ;;; that the minimum and the maximum are found from the same dictionary, and
 ;;; that the statistics cover an operation as they cover a solve. The laws
 ;;; below are the contract author's reading of those sentences, for the
-;;; owner's review. They are stated in what the published backend already
-;;; reports, so every expected count is computed here from ordinary solves:
+;;; owner's review; that of the budget is the owner's since 0.4.0. They are
+;;; stated in what the published backend already reports, so every expected
+;;; count is computed here from ordinary solves:
 ;;;
 ;;;   F     the iterations of SOLVE on the region with no objective: the
 ;;;         pivots that reach a feasible dictionary, and the pass that then
@@ -32,9 +33,11 @@
 ;;;   either, an empty region                  F iterations, F - 1 pivots
 ;;;
 ;;; SIMPLEX-BACKEND-NODES is 1 after an operation that answered (a region is
-;;; one relaxation) and 0 after one that was cut short. The budget is one
-;;; count of iterations over the whole operation. After PROJECT the
-;;; statistics are those of the last question the elimination asked.
+;;; one relaxation) and 0 after one that was cut short. The budget is given
+;;; to each optimisation anew and charged what its own solve takes, so an
+;;; operation needs max(Cmin, Cmax) of it, not the iterations it reports.
+;;; After PROJECT the statistics are those of the last question the
+;;; elimination asked.
 
 (defun operation-counts (backend)
   "(iterations pivots nodes) of the last call on BACKEND."
@@ -330,14 +333,28 @@ EXPRESSION that start from it."
                          (entails-p problem (list '<= *wide-expression* 0)
                                     :backend backend :budget 3)))
                  '(:left 3 0)))
-      ;; in the second optimisation of an operation too
-      (let ((budget (1- (shared-iterations problem *wide-expression*))))
+      ;; in the second optimisation of an operation too: the maximum, one
+      ;; step short of what its solve needs, which is enough for the minimum
+      (let ((least (optimisation-iterations problem :minimize *wide-expression*))
+            (greatest (optimisation-iterations problem :maximize *wide-expression*)))
+        (ok (< least greatest))
         (ok (equal (left (lambda (backend)
                            (implied-bounds problem *wide-expression*
-                                           :backend backend :budget budget)))
-                   (list :left budget 0)))))))
+                                           :backend backend :budget (1- greatest))))
+                   (list :left (1- (shared-iterations problem *wide-expression*)) 0)))))))
 
-;;; Budget: one count of iterations over the operation
+;;; Budget: each optimisation is given the budget anew (0.4.0, the owner's
+;;; decision of 2026-12-25). It is charged the iterations a solve of its own
+;;; would take, the feasibility pivots included although they were made once,
+;;; so an operation needs the budget its dearest solve needs, as through the
+;;; protocol's default methods.
+
+(defun solve-costs (kind name argument)
+  "The iterations of each solve by which the protocol's default method
+answers the budget case KIND NAME ARGUMENT, in order."
+  (let ((backend (make-instance 'itemised-backend)))
+    (funcall (budget-case-operation kind name argument) backend nil)
+    (reverse (solve-items backend))))
 
 (defun region-operation (kind problem argument)
   "A function of a backend and a budget that runs the operation KIND on
@@ -400,10 +417,12 @@ reported, in order, and the backend."
                       (:bounds (cost-expression argument))
                       (:entails (cost-constraint argument)))))
 
-(deftest-parametrize an-operation-has-one-budget-of-iterations
+(deftest-parametrize an-operation-gives-each-optimisation-the-budget
     ((kind name argument) :rows *budget-cases*)
-  (let ((operation (budget-case-operation kind name argument))
-        (out-of-budget (out-of-budget kind)))
+  (let* ((operation (budget-case-operation kind name argument))
+         (out-of-budget (out-of-budget kind))
+         (costs (solve-costs kind name argument))
+         (needed (reduce #'max costs)))
     (multiple-value-bind (unlimited reported backend)
         (operation-budget-run operation nil nil)
       (let* ((counts (operation-counts backend))
@@ -411,34 +430,41 @@ reported, in order, and the backend."
         (ok (null reported))
         (ok (>= iterations 1))
         (ok (not (equal unlimited out-of-budget)))
-        ;; a budget of exactly the iterations of the operation is enough
+        ;; what the dearest solve needs is enough
         (multiple-value-bind (answer reported backend)
-            (operation-budget-run operation iterations nil)
+            (operation-budget-run operation needed nil)
           (ok (equal answer unlimited))
           (ok (null reported))
           (ok (equal (operation-counts backend) counts)))
         ;; one below runs out, once, with the caller's budget, and every
-        ;; step of it was taken
+        ;; step of it was taken: in the second optimisation those after the
+        ;; feasible dictionary, on top of the whole first one
         (multiple-value-bind (answer reported backend)
-            (operation-budget-run operation (1- iterations) nil)
+            (operation-budget-run operation (1- needed) nil)
           (ok (equal answer out-of-budget))
-          (ok (equal reported (list (1- iterations))))
-          (ok (eql (first (operation-counts backend)) (1- iterations)))
+          (ok (equal reported (list (1- needed))))
+          (ok (eql (first (operation-counts backend))
+                   (if (= (first costs) needed)
+                       (1- needed)
+                       (- (+ (first costs) needed)
+                          (feasibility-iterations (cost-fixture name))))))
           (ok (eql (third (operation-counts backend)) 0)))
-        ;; allowed one step at a time it runs out once per iteration, and
-        ;; goes on in place: the same answer, evidence included, and the
-        ;; same totals
+        ;; allowed one step at a time it runs out once per iteration of
+        ;; each solve, and goes on in place: the same answer, evidence
+        ;; included, and the same totals
         (multiple-value-bind (answer reported backend)
             (operation-budget-run operation 0 1)
           (ok (equal answer unlimited))
-          (ok (= (length reported) iterations))
+          (ok (= (length reported) (reduce #'+ costs)))
           (ok (every #'zerop reported))
           (ok (equal (operation-counts backend) counts)))
-        ;; STORE-VALUE from one below
+        ;; STORE-VALUE from one below: what it allows is for the
+        ;; optimisation that ran out
         (multiple-value-bind (answer reported backend)
-            (operation-budget-run operation (1- iterations) 1)
+            (operation-budget-run operation (1- needed) 1)
           (ok (equal answer unlimited))
-          (ok (equal reported (list (1- iterations))))
+          (ok (equal reported (make-list (count needed costs)
+                                         :initial-element (1- needed))))
           (ok (equal (operation-counts backend) counts)))))))
 
 (deftest-parametrize an-operation-without-budget-runs-out
@@ -449,10 +475,9 @@ reported, in order, and the backend."
     (ok (equal reported '(0)))
     (ok (equal (operation-counts backend) '(0 0 0)))))
 
-(deftest-parametrize the-budget-is-not-given-to-each-optimisation-anew
-    ;; the default method gives each of its solves the budget as it is, so
-    ;; the larger of the two would do. The operation counts once: it needs
-    ;; the sum, and what either solve needs alone is not enough.
+(deftest-parametrize the-budget-is-given-to-each-optimisation-anew
+    ;; as the default method gives it to each of its solves: the larger of
+    ;; the two is enough, though the operation takes more iterations.
     ((name expression)
      :rows '((beale beale-objective)
              (chvatal chvatal-objective)
@@ -465,8 +490,11 @@ reported, in order, and the backend."
          (operation (region-operation :bounds problem expression)))
     (ok (< larger (shared-iterations problem expression)))
     (multiple-value-bind (answer reported) (operation-budget-run operation larger nil)
+      (ok (equal answer (operation-budget-run operation nil nil)))
+      (ok (null reported)))
+    (multiple-value-bind (answer reported) (operation-budget-run operation (1- larger) nil)
       (ok (equal answer '(nil nil :budget)))
-      (ok (equal reported (list larger))))))
+      (ok (equal reported (list (1- larger)))))))
 
 ;;; The limits of 0.2.0: an operation is one node
 
@@ -542,6 +570,16 @@ solves. What a projection costs at two cold solves a question."))
     (multiple-value-prog1 (backend-solve inner problem :budget budget)
       (incf (cold-iterations backend)
             (getf (simplex-backend-statistics inner) :iterations)))))
+
+(defclass itemised-backend (cold-backend)
+  ((items :initform '() :accessor solve-items
+          :documentation "The iterations of each solve, newest first."))
+  (:documentation "A COLD-BACKEND that keeps the cost of each of its solves."))
+
+(defmethod backend-solve :after ((backend itemised-backend) problem &key budget)
+  (declare (ignore problem budget))
+  (push (getf (simplex-backend-statistics (cold-inner backend)) :iterations)
+        (solve-items backend)))
 
 (defun dense-problem (variables constraints box)
   "VARIABLES variables V0, V1, ... in [-BOX, BOX] and CONSTRAINTS rows that
@@ -632,19 +670,22 @@ each mention all of them: the family of the protocol's own cost tests."
     (ok (< (recorded-iterations own) (cold-iterations cold)))))
 
 (deftest a-projection-gives-each-question-the-budget
-  ;; the budget of PROJECT bounds each question separately (and the rows the
-  ;; elimination makes by pairing: none here, every variable is kept). With
-  ;; what the dearest question needs every question is answered; with one
-  ;; less that question runs out, once, and the projection with it.
+  ;; the budget of PROJECT bounds each optimisation of each question
+  ;; separately (and the rows the elimination makes by pairing: none here,
+  ;; every variable is kept). With what the dearest solve needs every
+  ;; question is answered; with one less its question runs out, once, and
+  ;; the projection with it.
   (let* ((problem (cost-fixture 'optimal-12x16))
          (kept (problem-names problem))
          (unlimited (make-instance 'recording-backend))
          (projection (projection-of problem kept unlimited))
-         (dearest (reduce #'max (recorded-questions unlimited) :key #'caar)))
+         (dearest (loop for (nil region expression) in (recorded-questions unlimited)
+                        maximize (optimisation-iterations region :minimize expression)
+                        maximize (optimisation-iterations region :maximize expression))))
     (ok (eq (second projection) :projected))
-    ;; the fixture is what it says: the dearest question is two
-    ;; optimisations, neither of which needs the whole of it
-    (ok (>= dearest 20))
+    ;; the fixture is what it says: some question is two optimisations that
+    ;; together take more than the budget
+    (ok (< dearest (reduce #'max (recorded-questions unlimited) :key #'caar)))
     (flet ((run (budget)
              (let ((backend (make-instance 'recording-backend))
                    (reported '()))
