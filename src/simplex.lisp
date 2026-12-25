@@ -27,15 +27,19 @@
 ;;; point, then best bound first. Every comparison is exact, and no decision
 ;;; reads a clock or the order of a hash table.
 
+;;; The region (0.3.0): bounds and entailment take the same passes on one
+;;; dictionary that reaches feasibility once; see the end of this file.
+
 (defclass simplex-backend ()
   ((statistics :initform (list :iterations 0 :pivots 0)
                :type list
                :accessor backend-statistics
-               :documentation "(:iterations n :pivots n) of the last solve.")
+               :documentation "(:iterations n :pivots n) of the last call: a solve, or
+an operation on the region.")
    (nodes :initform 0
           :type (integer 0)
           :accessor backend-nodes
-          :documentation "The relaxations solved to an answer by the last solve.")
+          :documentation "The relaxations solved to an answer by the last call.")
    (node-limit :initarg :node-limit
                :initform nil
                :reader simplex-backend-node-limit
@@ -52,7 +56,9 @@ bounded. An answer of the relaxation itself has its certificate: duals with
 :OPTIMAL, Farkas multipliers with :INFEASIBLE, a point and a ray with
 :UNBOUNDED. An optimum found by search has the certificate of its point. One
 budget step per simplex iteration, over all nodes. :NODE-LIMIT and
-:TIME-LIMIT end a solve without a condition."))
+:TIME-LIMIT end a solve without a condition. Bounds and entailment on the
+region of a problem are its own (:BOUNDS): one feasibility phase for an
+operation, one budget over it, evidence always."))
 
 (defmethod shared-initialize :after ((backend simplex-backend) slot-names &key)
   (declare (ignore slot-names))
@@ -61,7 +67,7 @@ budget step per simplex iteration, over all nodes. :NODE-LIMIT and
     (check-type time-limit (or null (real 0)))))
 
 (defmethod backend-capabilities ((backend simplex-backend))
-  (list :linear :integer :exact :duals :certificate))
+  (list :linear :integer :exact :duals :certificate :bounds))
 
 (defstruct (dictionary (:constructor %make-dictionary) (:copier nil) (:predicate nil))
   "The simplex dictionary of one solve. Variable ids: 0 to n-1 are the
@@ -308,7 +314,7 @@ without its constant."
 ;;; Branch and bound
 
 (defstruct (tally (:copier nil) (:predicate nil))
-  "What one solve counts, over all its nodes."
+  "What one solve counts, over all its nodes; or one operation on the region."
   ;; the caller's budget, and the steps left of it; NIL: no budget
   (budget nil :type (or null (integer 0)))
   (left nil :type (or null (integer 0)))
@@ -499,19 +505,249 @@ and a bound, or :BUDGET when none was found."
             (backend-nodes backend) (tally-nodes tally)))))
 
 (defun simplex-backend-statistics (backend)
-  "The statistics of the last solve on BACKEND: (:iterations n :pivots n),
-summed over its nodes. An iteration is one pass of the simplex loop, the
-budget's step; a pivot is a change of basis. Both are 0 before the first
-solve. A fresh list."
+  "The statistics of the last call on BACKEND, a solve or an operation on the
+region (BACKEND-IMPLIED-BOUNDS, BACKEND-ENTAILS-P): (:iterations n :pivots n),
+summed over the nodes of a solve, or over the feasibility phase and the
+optimisations of an operation. An iteration is one pass of the simplex loop,
+the budget's step; a pivot is a change of basis. Both are 0 before the first
+call. A fresh list."
   (check-type backend simplex-backend)
   (copy-list (backend-statistics backend)))
 
 (defun simplex-backend-nodes (backend)
-  "The relaxations the last solve on BACKEND solved to an answer: the nodes
-of its search, the root included. A node cut short by the budget is not
-counted. 0 before the first solve."
+  "The relaxations the last call on BACKEND solved to an answer: for a solve
+the nodes of its search, the root included, a node cut short by the budget
+not counted; for an operation on the region 1 when it answered and 0 when it
+was cut short. 0 before the first call."
   (check-type backend simplex-backend)
   (backend-nodes backend))
+
+;;; Operations on the region (0.3.0): bounds and entailment of its own.
+;;;
+;;; An operation is one piece of work on one dictionary. The region's
+;;; dictionary, with no objective, is pivoted until no basic slack is out of
+;;; its range: the feasible dictionary, reached once. Each optimisation is a
+;;; copy of it with an objective row written into its columns, so the minimum
+;;; and the maximum both start there, and neither from where the other ended.
+;;; The passes are those of RUN-DICTIONARY behind the same budget gate, under
+;;; one tally for the whole operation. Finding that the dictionary is
+;;; feasible is not a pass: the first pass of an optimisation is the pass a
+;;; solve takes at that dictionary.
+
+(defun counted-pass (dictionary tally &optional step)
+  "One pass over DICTIONARY as RUN-DICTIONARY counts it, behind the budget
+gate. STEP, when given, is the list of values CHOOSE-STEP returned for
+DICTIONARY. The values of the step, after its pivot when it is one; NIL when
+the budget ran out and no handler allowed more steps."
+  (when (eql (tally-left tally) 0)
+    (let ((more (signal-budget-exceeded (tally-budget tally))))
+      (if more
+          (setf (tally-left tally) more)
+          (return-from counted-pass nil))))
+  (when (tally-left tally)
+    (decf (tally-left tally)))
+  (incf (tally-iterations tally))
+  (multiple-value-bind (action a b)
+      (if step (values-list step) (choose-step dictionary))
+    (when (eq action :pivot)
+      (pivot dictionary a b)
+      (incf (tally-pivots tally)))
+    (values action a b)))
+
+(defun reach-feasibility (dictionary tally)
+  "Pivot DICTIONARY, whose objective row is zero, until no basic slack is out
+of its range. :FEASIBLE, for which no pass is counted; :INFEASIBLE row tau,
+after the pass that finds it; NIL when the budget ran out."
+  (loop
+    ;; with no objective CHOOSE-STEP says :OPTIMAL exactly when its
+    ;; feasibility scan finds nothing
+    (let ((step (multiple-value-list (choose-step dictionary))))
+      (when (eq (first step) :optimal)
+        (return :feasible))
+      (multiple-value-bind (action a b) (counted-pass dictionary tally step)
+        (unless (eq action :pivot)
+          (return (values action a b)))))))
+
+(defun optimise (dictionary tally)
+  "Pivot DICTIONARY, which is feasible, until it answers: :OPTIMAL;
+:UNBOUNDED column delta; NIL when the budget ran out."
+  (loop
+    (multiple-value-bind (action a b) (counted-pass dictionary tally)
+      (unless (eq action :pivot)
+        (return (values action a b))))))
+
+(defun copy-dictionary (dictionary)
+  "A dictionary PIVOT can change without changing DICTIONARY. What a pivot
+never writes is shared."
+  (%make-dictionary :names (dictionary-names dictionary)
+                    :row-ids (dictionary-row-ids dictionary)
+                    :signs (dictionary-signs dictionary)
+                    :kinds (dictionary-kinds dictionary)
+                    :rows (map 'simple-vector #'copy-seq (dictionary-rows dictionary))
+                    :objective (copy-seq (dictionary-objective dictionary))
+                    :basis (copy-seq (dictionary-basis dictionary))
+                    :nonbasis (copy-seq (dictionary-nonbasis dictionary))
+                    :sense (dictionary-sense dictionary)))
+
+(defun install-objective (dictionary terms sense)
+  "Make SENSE (+1 to minimise, -1 to maximise) times the sum of TERMS,
+((name . coefficient) ...), the objective of DICTIONARY, written over its
+nonbasic columns as they are now: a basic variable is replaced by its row.
+DICTIONARY."
+  (let* ((names (dictionary-names dictionary))
+         (n (length names))
+         (rows (dictionary-rows dictionary))
+         (basis (dictionary-basis dictionary))
+         (nonbasis (dictionary-nonbasis dictionary))
+         (objective (make-array (1+ n) :initial-element 0)))
+    (loop for (name . coefficient) in terms
+          for id = (position name names)
+          for weight = (* sense coefficient)
+          for column = (position id nonbasis)
+          do (if column
+                 (incf (svref objective column) weight)
+                 (let ((row (svref rows (position id basis))))
+                   (dotimes (j (1+ n))
+                     (incf (svref objective j) (* weight (svref row j)))))))
+    (setf (dictionary-objective dictionary) objective
+          (dictionary-sense dictionary) sense)
+    dictionary))
+
+(defun point-past-zero (dictionary column delta terms constant)
+  "A point of the region at which the sum of TERMS plus CONSTANT is strictly
+on the side of 0 towards which DICTIONARY improves it for ever, by nonbasic
+COLUMN moving by DELTA: the vertex, moved along the ray by the fewest whole
+steps that get there."
+  (let ((point (dictionary-point dictionary))
+        (ray (dictionary-ray dictionary column delta))
+        ;; +1 when the sum grows along the ray, -1 when it falls
+        (toward (- (dictionary-sense dictionary))))
+    (flet ((along (name)
+             (or (cdr (assoc name ray)) 0)))
+      (let* ((at (* toward (+ constant
+                              (loop for (name . coefficient) in terms
+                                    sum (* coefficient (cdr (assoc name point)))))))
+             ;; positive: the entering column has a cost
+             (rate (* toward (loop for (name . coefficient) in terms
+                                   sum (* coefficient (along name)))))
+             (steps (if (plusp at) 0 (1+ (floor (- at) rate)))))
+        (loop for (name . value) in point
+              collect (cons name (+ value (* steps (along name)))))))))
+
+(defun call-as-operation (backend budget function)
+  "Call FUNCTION with the tally of one operation on BACKEND under BUDGET and
+return its values; NIL, without calling it, when a limit of BACKEND leaves
+room for no relaxation at all. The statistics and the nodes of BACKEND are
+those of the operation afterwards, as after a solve."
+  (let ((tally (make-tally :budget budget :left budget)))
+    (unwind-protect
+         ;; An operation is one relaxation and searches no tree: a limit
+         ;; stops it only before its first step, and no clock is read.
+         (unless (or (eql (simplex-backend-node-limit backend) 0)
+                     (let ((seconds (simplex-backend-time-limit backend)))
+                       (and seconds (zerop seconds))))
+           (funcall function tally))
+      ;; also when a handler leaves the operation
+      (setf (backend-statistics backend) (list :iterations (tally-iterations tally)
+                                               :pivots (tally-pivots tally))
+            (backend-nodes backend) (tally-nodes tally)))))
+
+(defmethod backend-implied-bounds ((backend simplex-backend) region expression &key budget)
+  "The least and the greatest value of EXPRESSION on REGION, and :BOUNDS;
+NIL, NIL, :INFEASIBLE on an empty region. Feasibility is reached once and
+the minimum and the maximum are each found from that feasible dictionary.
+BUDGET is one count of iterations over the whole operation: when it runs out
+and no handler of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit of BACKEND
+is 0, the answer is NIL, NIL, :BUDGET."
+  (check-type budget (or null (integer 0)))
+  (multiple-value-bind (terms constant) (linear-form expression)
+    (multiple-value-bind (lower upper status)
+        (call-as-operation
+         backend budget
+         (lambda (tally)
+           (let ((base (make-dictionary region :objective-p nil)))
+             (case (reach-feasibility base tally)
+               (:infeasible
+                (setf (tally-nodes tally) 1)
+                (values nil nil :infeasible))
+               (:feasible
+                (let* ((low (install-objective (copy-dictionary base) terms 1))
+                       (high (install-objective base terms -1))
+                       (least (optimise low tally))
+                       (greatest (and least (optimise high tally))))
+                  (when greatest
+                    (setf (tally-nodes tally) 1)
+                    (values (and (eq least :optimal)
+                                 (+ constant (dictionary-bound low)))
+                            (and (eq greatest :optimal)
+                                 (- constant (dictionary-bound high)))
+                            :bounds))))))))
+      (values lower upper (or status :budget)))))
+
+(defun entailment-from (base terms constant sides tally)
+  "Whether the sum of TERMS plus CONSTANT is on the side of 0 that each of
+SIDES asks for (:AT-MOST: <= 0, :AT-LEAST: >= 0) everywhere on the region of
+BASE, its feasible dictionary, which is used up. The three values of
+BACKEND-ENTAILS-P; NIL when the budget ran out."
+  (flet ((answer (entailed-p evidence)
+           (setf (tally-nodes tally) 1)
+           (values entailed-p evidence t)))
+    (loop with proofs = '()
+          for (key . more) on sides
+          ;; the sum is <= 0 everywhere when its maximum is, >= 0 when its
+          ;; minimum is
+          for sense = (if (eq key :at-most) -1 1)
+          for dictionary = (install-objective (if more (copy-dictionary base) base)
+                                              terms sense)
+          do (multiple-value-bind (action column delta) (optimise dictionary tally)
+               (ecase action
+                 ((nil) (return nil))
+                 (:optimal
+                  (let ((extreme (+ constant (* sense (dictionary-bound dictionary)))))
+                    (when (minusp (* sense extreme))
+                      (return (answer nil (list :not-entailed
+                                                :values (dictionary-point dictionary)))))
+                    (setf proofs (append proofs
+                                         (list key (dictionary-duals dictionary))))))
+                 (:unbounded
+                  (return (answer nil (list :not-entailed
+                                            :values (point-past-zero dictionary column delta
+                                                                     terms constant)))))))
+          finally (return (answer t (cons :entailed proofs))))))
+
+(defmethod backend-entails-p ((backend simplex-backend) region relation &key budget)
+  "Whether RELATION holds everywhere on REGION, evidence that
+CHECK-ENTAILMENT accepts, and T. One optimisation of left minus right for <=
+or >=, two for =, the maximum first, from the one feasible dictionary. The
+evidence is the duals of each optimisation; the Farkas multipliers of an
+empty region; or a point of the region where RELATION fails, the vertex or,
+when the optimisation is unbounded, a point along its ray. BUDGET is one
+count of iterations over the whole operation: when it runs out and no handler
+of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit of BACKEND is 0, the
+values are NIL, NIL, NIL."
+  (check-type budget (or null (integer 0)))
+  (let ((sides (ecase (first relation)
+                 (<= '(:at-most))
+                 (>= '(:at-least))
+                 (= '(:at-most :at-least)))))
+    (multiple-value-bind (terms constant)
+        (linear-form (list '- (second relation) (third relation)))
+      (multiple-value-bind (entailed-p evidence decided-p)
+          (call-as-operation
+           backend budget
+           (lambda (tally)
+             (let ((base (make-dictionary region :objective-p nil)))
+               (multiple-value-bind (state row tau) (reach-feasibility base tally)
+                 (case state
+                   (:infeasible
+                    (setf (tally-nodes tally) 1)
+                    (values t
+                            (list :infeasible
+                                  :multipliers (dictionary-multipliers base row tau))
+                            t))
+                   (:feasible
+                    (entailment-from base terms constant sides tally)))))))
+        (values entailed-p evidence decided-p)))))
 
 ;;; Loading the system makes the simplex the default backend, unless the
 ;;; caller or another backend system set one first.
