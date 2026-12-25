@@ -533,6 +533,11 @@ was cut short. 0 before the first call."
 ;;; one tally for the whole operation. Finding that the dictionary is
 ;;; feasible is not a pass: the first pass of an optimisation is the pass a
 ;;; solve takes at that dictionary.
+;;;
+;;; The tally counts each pass once; the budget is given to each optimisation
+;;; anew (0.4.0) and charged with the shared passes too. So a budget runs out
+;;; exactly where it does in the protocol's default methods, which solve for
+;;; each optimisation from nothing.
 
 (defun counted-pass (dictionary tally &optional step)
   "One pass over DICTIONARY as RUN-DICTIONARY counts it, behind the budget
@@ -575,6 +580,18 @@ after the pass that finds it; NIL when the budget ran out."
     (multiple-value-bind (action a b) (counted-pass dictionary tally)
       (unless (eq action :pivot)
         (return (values action a b))))))
+
+(defun renew-budget (tally shared)
+  "Give the next optimisation of an operation the budget of TALLY anew. It is
+charged SHARED, the passes that reached the feasible dictionary it starts
+from, which a solve of its own would take again; where they are more than the
+budget it runs out as that solve would. NIL when no handler allowed enough."
+  (let ((allowed (tally-budget tally)))
+    (loop while (and allowed (< allowed shared))
+          do (incf allowed (or (signal-budget-exceeded (tally-budget tally))
+                               (return-from renew-budget nil))))
+    (setf (tally-left tally) (and allowed (- allowed shared)))
+    t))
 
 (defun copy-dictionary (dictionary)
   "A dictionary PIVOT can change without changing DICTIONARY. What a pivot
@@ -656,9 +673,9 @@ those of the operation afterwards, as after a solve."
   "The least and the greatest value of EXPRESSION on REGION, and :BOUNDS;
 NIL, NIL, :INFEASIBLE on an empty region. Feasibility is reached once and
 the minimum and the maximum are each found from that feasible dictionary.
-BUDGET is one count of iterations over the whole operation: when it runs out
-and no handler of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit of BACKEND
-is 0, the answer is NIL, NIL, :BUDGET."
+Each of the two is given BUDGET anew, as a solve of its own would be: when it
+runs out and no handler of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit
+of BACKEND is 0, the answer is NIL, NIL, :BUDGET."
   (check-type budget (or null (integer 0)))
   (multiple-value-bind (terms constant) (linear-form expression)
     (multiple-value-bind (lower upper status)
@@ -671,10 +688,13 @@ is 0, the answer is NIL, NIL, :BUDGET."
                 (setf (tally-nodes tally) 1)
                 (values nil nil :infeasible))
                (:feasible
-                (let* ((low (install-objective (copy-dictionary base) terms 1))
+                (let* ((shared (tally-iterations tally))
+                       (low (install-objective (copy-dictionary base) terms 1))
                        (high (install-objective base terms -1))
                        (least (optimise low tally))
-                       (greatest (and least (optimise high tally))))
+                       (greatest (and least
+                                      (renew-budget tally shared)
+                                      (optimise high tally))))
                   (when greatest
                     (setf (tally-nodes tally) 1)
                     (values (and (eq least :optimal)
@@ -687,19 +707,24 @@ is 0, the answer is NIL, NIL, :BUDGET."
 (defun entailment-from (base terms constant sides tally)
   "Whether the sum of TERMS plus CONSTANT is on the side of 0 that each of
 SIDES asks for (:AT-MOST: <= 0, :AT-LEAST: >= 0) everywhere on the region of
-BASE, its feasible dictionary, which is used up. The three values of
-BACKEND-ENTAILS-P; NIL when the budget ran out."
+BASE, its feasible dictionary, which is used up; TALLY has counted the passes
+that reached it and no others. The three values of BACKEND-ENTAILS-P; NIL
+when the budget ran out."
   (flet ((answer (entailed-p evidence)
            (setf (tally-nodes tally) 1)
            (values entailed-p evidence t)))
     (loop with proofs = '()
+          with shared = (tally-iterations tally)
           for (key . more) on sides
+          for first-p = t then nil
           ;; the sum is <= 0 everywhere when its maximum is, >= 0 when its
           ;; minimum is
           for sense = (if (eq key :at-most) -1 1)
           for dictionary = (install-objective (if more (copy-dictionary base) base)
                                               terms sense)
-          do (multiple-value-bind (action column delta) (optimise dictionary tally)
+          do (multiple-value-bind (action column delta)
+                 (and (or first-p (renew-budget tally shared))
+                      (optimise dictionary tally))
                (ecase action
                  ((nil) (return nil))
                  (:optimal
@@ -721,10 +746,10 @@ CHECK-ENTAILMENT accepts, and T. One optimisation of left minus right for <=
 or >=, two for =, the maximum first, from the one feasible dictionary. The
 evidence is the duals of each optimisation; the Farkas multipliers of an
 empty region; or a point of the region where RELATION fails, the vertex or,
-when the optimisation is unbounded, a point along its ray. BUDGET is one
-count of iterations over the whole operation: when it runs out and no handler
-of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit of BACKEND is 0, the
-values are NIL, NIL, NIL."
+when the optimisation is unbounded, a point along its ray. Each optimisation
+is given BUDGET anew, as a solve of its own would be: when it runs out and
+no handler of OPTIMIZE-BUDGET-EXCEEDED allows more, or a limit of BACKEND is
+0, the values are NIL, NIL, NIL."
   (check-type budget (or null (integer 0)))
   (let ((sides (ecase (first relation)
                  (<= '(:at-most))

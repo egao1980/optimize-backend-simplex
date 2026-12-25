@@ -1,5 +1,5 @@
 (defsystem "optimize-backend-simplex"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "optimize-protocol backend: exact rational simplex for linear problems, branch and bound for integer variables, pure Lisp"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -11,7 +11,7 @@
   :in-order-to ((test-op (test-op "optimize-backend-simplex/tests"))))
 
 (defsystem "optimize-backend-simplex/tests"
-  :version "0.3.0"
+  :version "0.4.0"
   :description "Tests of optimize-backend-simplex, and the optimize-protocol conformance suite on it"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -30,7 +30,8 @@
                (:file "search")
                (:file "limits")
                (:file "region")
-               (:file "region-cost"))
+               (:file "region-cost")
+               (:file "region-budget"))
   :perform (test-op (o c)
                     (unless (symbol-call :optimize-backend-simplex/tests
                                          :run-with-simplex)

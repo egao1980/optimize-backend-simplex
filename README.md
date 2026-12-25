@@ -2,7 +2,7 @@
 
 [optimize-protocol](https://github.com/egao1980/optimize-protocol) backend: an exact rational simplex for linear problems, with branch and bound for integer and Boolean variables, pure Lisp. No floats, no tolerance: `1/3` comes back as `1/3`.
 
-**Status:** 0.3.0 (slices OP0, OP1, OP3 and OP7, Track L). Needs optimize-protocol 0.6.0. Brief: [cl-stack/docs/capabilities/optimize.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/optimize.md).
+**Status:** 0.4.0 (slices OP0, OP1, OP3 and OP7, Track L). Needs optimize-protocol 0.6.0. Brief: [cl-stack/docs/capabilities/optimize.md](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/optimize.md).
 
 Loading `optimize-backend-simplex` makes a `simplex-backend` the default `optimize-protocol:*optimize-backend*` when none is set.
 
@@ -102,9 +102,9 @@ optimize-protocol 0.6.0 asks three questions about the region of a problem (the 
 - **Answers** are those of the default methods. The methods are given the region, so the kinds of the variables play no part: with integer or Boolean variables the answers are about the relaxation.
 - **Evidence** is always given, and `optimize-protocol:check-entailment` checks it without the backend: the duals of each optimisation for an entailment that holds, the Farkas multipliers of an empty region, a point of the region for one that does not hold. When the optimisation is unbounded, the point is the vertex moved along the ray until the constraint fails.
 - **Statistics.** `:iterations` and `:pivots` are summed over the operation. The feasibility pivots are counted once and each optimisation ends with the one pass that answers it. With `F` the iterations of a solve of the region with no objective, and `Cmin`, `Cmax` those of the solves that minimise and maximise the expression: `implied-bounds` takes `Cmin + Cmax - F + 1` iterations where two solves take `Cmin + Cmax`; a one-sided entailment takes those of its one solve; an empty region takes `F`. `simplex-backend-nodes` is 1 after an operation that answered and 0 after one cut short.
-- **Budget.** `:budget n` is one count of iterations over the whole operation, not an allowance for each optimisation. Before the iteration that would pass it, `optimize-budget-exceeded` is signalled with the caller's budget; `(store-value n)` allows `n` more and the operation goes on in place, to the answer, evidence and statistics it has without a budget. Unhandled, the answer is `nil, nil, :budget` for bounds and `nil, nil, nil` for an entailment. `:budget 0` always runs out.
+- **Budget.** `:budget n` is given to each optimisation anew, as the default methods give it to each of their solves. An optimisation is charged what its own solve would take: the feasibility iterations count toward each of the two, although they are made once. So `implied-bounds` needs a budget of `max(Cmin, Cmax)`, less than the iterations it reports, and the same budget gives the same answer, after the same signals, as through the default methods. Before the iteration that would pass it, `optimize-budget-exceeded` is signalled with the caller's budget; `(store-value n)` allows that optimisation `n` more and the operation goes on in place, to the answer, evidence and statistics it has without a budget. Unhandled, the answer is `nil, nil, :budget` for bounds and `nil, nil, nil` for an entailment. `:budget 0` always runs out.
 - **Limits.** An operation is one relaxation and searches no tree. `:node-limit 0` and `:time-limit 0` give the budget answer without a step and without a condition; any other value does not stop an operation, and no clock is read.
-- **Projection is the protocol's.** The backend has no `backend-project` and does not declare `:project`: `project` is the protocol's elimination, which asks this backend through `backend-implied-bounds`. Each of its questions is one operation, with the budget given to `project` as its own; afterwards the statistics are those of the last question.
+- **Projection is the protocol's.** The backend has no `backend-project` and does not declare `:project`: `project` is the protocol's elimination, which asks this backend through `backend-implied-bounds`. Each of its questions is one operation, given the budget of `project` as it is; afterwards the statistics are those of the last question.
 - The two methods trust their arguments as the protocol's operations pass them: the names of the expression are variables of the region.
 
 ## Not built
@@ -118,6 +118,11 @@ optimize-protocol 0.6.0 asks three questions about the region of a problem (the 
 `(asdf:test-system "optimize-backend-simplex")`: optimize-protocol's conformance suites, plus the cycling examples, comparison with the reference backend on generated problems, constructed problems up to 30 variables by 40 constraints with every certificate checked, for the search: hand-traced node counts, knapsacks and assignments, determinism, and every way to stop, and for the region: the answers against the protocol's default methods with every evidence checked, and the statistics, budget and limits of an operation computed from ordinary solves.
 
 ## Changelog
+
+### 0.4.0
+
+- The budget of an operation on the region is given to each optimisation anew; 0.3.0 counted it once over the operation ([#10](https://github.com/egao1980/optimize-backend-simplex/issues/10)). The same budget now gives the same answers as the protocol's default methods. A budget that was enough stays enough. A handler that allows more steps is asked again when the next optimisation runs out: what it allowed the first is not carried over.
+- Answers, evidence and statistics without a budget are unchanged.
 
 ### 0.3.0
 
