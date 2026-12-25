@@ -1,7 +1,7 @@
 (in-package #:optimize-backend-simplex)
 
-;;; optimize-backend-simplex 0.1.0: an exact rational simplex on a condensed
-;;; dictionary.
+;;; optimize-backend-simplex: an exact rational simplex on a condensed
+;;; dictionary, and branch and bound over it.
 ;;;
 ;;; The protocol's normal form is kept as it is: every variable is free and
 ;;; every bound is a row. Row i, a_i . x REL b_i, gets one slack
@@ -19,6 +19,13 @@
 ;;; While a basic slack is out of its range the pass repairs the one of
 ;;; smallest index (the rule of Dutertre and de Moura's CHECK, which
 ;;; terminates); once none is, it is the primal simplex under Bland's rule.
+;;;
+;;; Integer variables: a node of the search is the problem's rows and some
+;;; branches, more rows of the same form, solved from the start. Rows that
+;;; are not the problem's never reach an answer: only the root's duals and
+;;; multipliers are read. The search is depth first until it has an integer
+;;; point, then best bound first. Every comparison is exact, and no decision
+;;; reads a clock or the order of a hash table.
 
 (defclass simplex-backend ()
   ((statistics :initform (list :iterations 0 :pivots 0)
@@ -28,7 +35,7 @@
    (nodes :initform 0
           :type (integer 0)
           :accessor backend-nodes
-          :documentation "The relaxations solved by the last solve.")
+          :documentation "The relaxations solved to an answer by the last solve.")
    (node-limit :initarg :node-limit
                :initform nil
                :reader simplex-backend-node-limit
@@ -36,15 +43,25 @@
    (time-limit :initarg :time-limit
                :initform nil
                :reader simplex-backend-time-limit
-               :documentation "NIL, or the seconds one solve may take."))
-  (:documentation "Exact rational simplex for linear problems: no floats, no
-tolerance. Terminates on degenerate problems; returns duals and a
-certificate with every :OPTIMAL answer, Farkas multipliers with every
-:INFEASIBLE one, a point and a ray with every :UNBOUNDED one. One budget
-step per simplex iteration."))
+               :documentation "NIL, or the seconds after which a solve starts
+no further relaxation."))
+  (:documentation "Exact rational simplex for linear problems, with branch and
+bound for integer variables: no floats, no tolerance. Terminates on
+degenerate problems, and on integer problems whose integer variables are all
+bounded. An answer of the relaxation itself has its certificate: duals with
+:OPTIMAL, Farkas multipliers with :INFEASIBLE, a point and a ray with
+:UNBOUNDED. An optimum found by search has the certificate of its point. One
+budget step per simplex iteration, over all nodes. :NODE-LIMIT and
+:TIME-LIMIT end a solve without a condition."))
+
+(defmethod shared-initialize :after ((backend simplex-backend) slot-names &key)
+  (declare (ignore slot-names))
+  (with-slots (node-limit time-limit) backend
+    (check-type node-limit (or null (integer 0)))
+    (check-type time-limit (or null (real 0)))))
 
 (defmethod backend-capabilities ((backend simplex-backend))
-  (list :linear :exact :duals :certificate))
+  (list :linear :integer :exact :duals :certificate))
 
 (defstruct (dictionary (:constructor %make-dictionary) (:copier nil) (:predicate nil))
   "The simplex dictionary of one solve. Variable ids: 0 to n-1 are the
@@ -68,25 +85,25 @@ problem's variables in declaration order, n+i is the slack of row i."
   ;; -1 when the problem maximises, else +1
   (sense 1 :type (member -1 1)))
 
-(defun make-dictionary (problem)
+(defun make-dictionary (problem &key (rows (problem-rows problem)) (objective-p t))
   "The starting dictionary of PROBLEM: the slacks basic, the variables
-nonbasic at 0."
+nonbasic at 0. ROWS are the rows to use, in the form of PROBLEM-ROWS; without
+OBJECTIVE-P the objective is left out."
   (let* ((names (map 'simple-vector #'variable-name (problem-variables problem)))
          (n (length names))
          (index (make-hash-table :test #'eq :size (max 1 n)))
-         (protocol-rows (problem-rows problem))
-         (m (length protocol-rows))
+         (m (length rows))
          (row-ids (make-array m))
          (signs (make-array m))
          (kinds (make-array (+ n m) :initial-element :free))
-         (rows (make-array m))
+         (dictionary-rows (make-array m))
          (basis (make-array m))
          (nonbasis (make-array n))
          (objective (make-array (1+ n) :initial-element 0)))
     (dotimes (j n)
       (setf (gethash (svref names j) index) j
             (svref nonbasis j) j))
-    (loop for (id relation terms rhs) in protocol-rows
+    (loop for (id relation terms rhs) in rows
           for i from 0
           for sign = (if (eq relation '<=) -1 1)
           for row = (make-array (1+ n) :initial-element 0)
@@ -96,14 +113,15 @@ nonbasic at 0."
                    (svref row-ids i) id
                    (svref signs i) sign
                    (svref kinds (+ n i)) (if (eq relation '=) :fixed :nonneg)
-                   (svref rows i) row
+                   (svref dictionary-rows i) row
                    (svref basis i) (+ n i)))
     (multiple-value-bind (sense terms) (problem-objective-terms problem)
       (let ((sigma (if (eq sense :maximize) -1 1)))
-        (loop for (name . coefficient) in terms
-              do (incf (svref objective (gethash name index)) (* sigma coefficient)))
+        (when objective-p
+          (loop for (name . coefficient) in terms
+                do (incf (svref objective (gethash name index)) (* sigma coefficient))))
         (%make-dictionary :names names :row-ids row-ids :signs signs :kinds kinds
-                          :rows rows :objective objective
+                          :rows dictionary-rows :objective objective
                           :basis basis :nonbasis nonbasis :sense sigma)))))
 
 (defun choose-step (dictionary)
@@ -281,60 +299,217 @@ by DELTA and nothing stops it."
         (when (< id n)
           (push (cons (svref names id) (* delta (svref (svref rows k) q))) ray))))))
 
+(defun dictionary-bound (dictionary)
+  "The objective at the current vertex, as DICTIONARY has it: minimised,
+without its constant."
+  (let ((objective (dictionary-objective dictionary)))
+    (svref objective (1- (length objective)))))
+
+;;; Branch and bound
+
+(defstruct (tally (:copier nil) (:predicate nil))
+  "What one solve counts, over all its nodes."
+  ;; the caller's budget, and the steps left of it; NIL: no budget
+  (budget nil :type (or null (integer 0)))
+  (left nil :type (or null (integer 0)))
+  (iterations 0 :type (integer 0))
+  (pivots 0 :type (integer 0))
+  ;; the relaxations solved to an answer
+  (nodes 0 :type (integer 0)))
+
+(defun run-dictionary (dictionary tally)
+  "Pivot DICTIONARY until it answers. The values of CHOOSE-STEP that say how:
+:OPTIMAL; :INFEASIBLE row tau; :UNBOUNDED column delta. NIL when the budget
+ran out and no handler allowed more steps."
+  (loop
+    ;; The budget is a gate in front of the pass: it never changes what the
+    ;; pass does.
+    (when (eql (tally-left tally) 0)
+      (let ((more (signal-budget-exceeded (tally-budget tally))))
+        (if more
+            (setf (tally-left tally) more)
+            (return nil))))
+    (when (tally-left tally)
+      (decf (tally-left tally)))
+    (incf (tally-iterations tally))
+    (multiple-value-bind (action a b) (choose-step dictionary)
+      (cond ((eq action :pivot)
+             (pivot dictionary a b)
+             (incf (tally-pivots tally)))
+            (t
+             (incf (tally-nodes tally))
+             (return (values action a b)))))))
+
+(defstruct (node (:copier nil) (:predicate nil))
+  "A relaxation of the search: the problem's rows and some branches."
+  ;; rows ((:branch name relation) relation ((name . 1)) integer), at most one
+  ;; for each variable and relation
+  (branches nil :type list)
+  (depth 0 :type (integer 0))
+  ;; the DICTIONARY-BOUND of the parent, which no point of this node beats;
+  ;; NIL at the root and in a search without an objective
+  (bound nil :type (or null rational)))
+
+(defun child-node (parent name relation limit bound)
+  "PARENT with the branch NAME RELATION LIMIT, which is tighter than the one
+on the same side it replaces."
+  (let ((id (list :branch name relation)))
+    (make-node :branches (cons (list id relation (list (cons name 1)) limit)
+                               (remove id (node-branches parent) :key #'first :test #'equal))
+               :depth (1+ (node-depth parent))
+               :bound bound)))
+
+(defun branching-variable (problem point)
+  "The integer variable whose value in POINT has the fractional part nearest
+1/2, the first declared of several, and that value. POINT is not integral."
+  (let ((best nil) (best-value nil) (best-distance 1/2))
+    (dolist (name (problem-integer-variables problem) (values best best-value))
+      (let* ((value (cdr (assoc name point :test #'eq)))
+             (distance (abs (- (mod value 1) 1/2))))
+        (when (< distance best-distance)
+          (setf best name best-value value best-distance distance))))))
+
+(defun child-nodes (problem parent point bound)
+  "The two children of PARENT, whose relaxation has its optimum BOUND at
+POINT: first the one on the side nearer the branching variable's value, the
+lower one on a tie."
+  (multiple-value-bind (name value) (branching-variable problem point)
+    (multiple-value-bind (floor fraction) (floor value)
+      (let ((down (child-node parent name '<= floor bound))
+            (up (child-node parent name '>= (1+ floor) bound)))
+        (if (<= fraction 1/2)
+            (list down up)
+            (list up down))))))
+
+(defun best-open-node (open)
+  "The node of OPEN, newest first, with the best bound; of several the
+deepest, then the oldest."
+  (flet ((before-p (a b)
+           (or (< (node-bound a) (node-bound b))
+               (and (= (node-bound a) (node-bound b))
+                    (> (node-depth a) (node-depth b))))))
+    ;; an older node wins a tie
+    (reduce (lambda (best node) (if (before-p best node) best node)) open)))
+
+(defun branch-and-bound (backend problem rows tally start)
+  "The answer to PROBLEM, whose PROBLEM-ROWS are ROWS; START is the real time
+at which the solve began. A problem without integer variables is answered by
+its root. Every integer point better than the incumbent is a point of NODE or
+of a node in OPEN, so an empty OPEN proves the answer."
+  (let ((node-limit (simplex-backend-node-limit backend))
+        (time-limit (simplex-backend-time-limit backend))
+        (node (make-node))
+        ;; the nodes that wait, newest first, all better than the incumbent
+        (open '())
+        (incumbent nil) (incumbent-bound nil)
+        ;; of the root, when it was solved and has an optimum
+        (root-bound nil)
+        ;; of the root, when it is unbounded: from then on any integer point
+        ;; will do
+        (ray nil))
+    (multiple-value-bind (sense terms constant) (problem-objective-terms problem)
+      (declare (ignore terms))
+      (let ((objective-p (and sense t)))
+        (labels ((limit-reached-p ()
+                   (or (and node-limit (>= (tally-nodes tally) node-limit))
+                       (and time-limit
+                            (>= (/ (- (get-internal-real-time) start)
+                                   internal-time-units-per-second)
+                                time-limit))))
+                 (objective-value (bound)
+                   (+ (if (eq sense :maximize) (- bound) bound) constant))
+                 (stopped ()
+                   ;; NODE has not been answered: it is still open
+                   (cond (incumbent
+                          (make-solution problem :feasible
+                                         :values incumbent
+                                         :bound (objective-value
+                                                 (reduce #'min open :key #'node-bound
+                                                                    :initial-value (node-bound node)))))
+                         (root-bound
+                          (make-solution problem :budget :bound (objective-value root-bound)))
+                         (t (make-solution problem :budget)))))
+          (loop
+            (when (limit-reached-p)
+              (return (stopped)))
+            (let ((dictionary (make-dictionary problem
+                                               :rows (append rows (node-branches node))
+                                               :objective-p objective-p))
+                  (root-p (null (node-branches node))))
+              (multiple-value-bind (action a b) (run-dictionary dictionary tally)
+                (ecase action
+                  ((nil) (return (stopped)))
+                  (:infeasible
+                   (when root-p
+                     (return (make-solution problem :infeasible
+                                            :multipliers (dictionary-multipliers dictionary a b)))))
+                  ((:optimal :unbounded)
+                   ;; Only the root can be unbounded: below a bounded root
+                   ;; every node is bounded, below an unbounded one there is
+                   ;; no objective.
+                   (when (eq action :unbounded)
+                     (setf ray (dictionary-ray dictionary a b)
+                           objective-p nil))
+                   (let ((point (dictionary-point dictionary))
+                         (bound (and objective-p (dictionary-bound dictionary))))
+                     (when root-p
+                       (setf root-bound bound))
+                     (cond ((and incumbent (>= bound incumbent-bound)))
+                           ((not (problem-integral-p problem point))
+                            (destructuring-bind (first second)
+                                (child-nodes problem node point bound)
+                              (setf open (list* first second open))))
+                           (ray
+                            (return (make-solution problem :unbounded :values point :ray ray)))
+                           (root-p
+                            (return (make-solution problem :optimal
+                                                   :values point
+                                                   :duals (dictionary-duals dictionary))))
+                           ((not objective-p)
+                            (return (make-solution problem :optimal :values point)))
+                           (t
+                            (setf incumbent point
+                                  incumbent-bound bound
+                                  open (remove-if (lambda (waiting)
+                                                    (>= (node-bound waiting) bound))
+                                                  open)))))))))
+            (when (null open)
+              ;; proven by search: no duals, no multipliers
+              (return (if incumbent
+                          (make-solution problem :optimal :values incumbent)
+                          (make-solution problem :infeasible))))
+            (setf node (if incumbent (best-open-node open) (first open))
+                  open (remove node open :test #'eq :count 1))))))))
+
 (defmethod backend-solve ((backend simplex-backend) problem &key budget)
-  "Solve PROBLEM by the exact simplex. One budget step per iteration, the
-one that proves the answer included; when BUDGET runs out and no handler of
-OPTIMIZE-BUDGET-EXCEEDED allows more steps, the answer is a :BUDGET solution."
+  "Solve PROBLEM by the exact simplex, with branch and bound when the
+relaxation's answer is not an integer point. One budget step per iteration,
+over all nodes, the one that proves an answer included. When BUDGET runs out
+and no handler of OPTIMIZE-BUDGET-EXCEEDED allows more steps, or a limit of
+BACKEND is reached, the answer is :FEASIBLE with the best integer point found
+and a bound, or :BUDGET when none was found."
   (check-type budget (or null (integer 0)))
-  (let ((dictionary (make-dictionary problem))
-        (left budget)
-        (iterations 0)
-        (pivots 0))
-    (declare (type (integer 0) iterations pivots))
-    (unwind-protect
-         (loop
-           ;; The budget is a gate in front of the pass: it never changes
-           ;; what the pass does.
-           (when (eql left 0)
-             (let ((more (signal-budget-exceeded budget)))
-               (if more
-                   (setf left more)
-                   (return (make-solution problem :budget)))))
-           (when left
-             (decf left))
-           (incf iterations)
-           (multiple-value-bind (action a b) (choose-step dictionary)
-             (ecase action
-               (:pivot
-                (pivot dictionary a b)
-                (incf pivots))
-               (:optimal
-                (return (make-solution problem :optimal
-                                       :values (dictionary-point dictionary)
-                                       :duals (dictionary-duals dictionary))))
-               (:infeasible
-                (return (make-solution problem :infeasible
-                                       :multipliers (dictionary-multipliers dictionary a b))))
-               (:unbounded
-                (return (make-solution problem :unbounded
-                                       :values (dictionary-point dictionary)
-                                       :ray (dictionary-ray dictionary a b)))))))
+  (let ((start (get-internal-real-time))
+        (rows (problem-rows problem))
+        (tally (make-tally :budget budget :left budget)))
+    (unwind-protect (branch-and-bound backend problem rows tally start)
       ;; also when a handler leaves the solve
-      (setf (backend-statistics backend)
-            (list :iterations iterations :pivots pivots)))))
+      (setf (backend-statistics backend) (list :iterations (tally-iterations tally)
+                                               :pivots (tally-pivots tally))
+            (backend-nodes backend) (tally-nodes tally)))))
 
 (defun simplex-backend-statistics (backend)
-  "The statistics of the last solve on BACKEND: (:iterations n :pivots n).
-An iteration is one pass of the simplex loop, the budget's step; a pivot is
-a change of basis. Both are 0 before the first solve. A fresh list."
+  "The statistics of the last solve on BACKEND: (:iterations n :pivots n),
+summed over its nodes. An iteration is one pass of the simplex loop, the
+budget's step; a pivot is a change of basis. Both are 0 before the first
+solve. A fresh list."
   (check-type backend simplex-backend)
   (copy-list (backend-statistics backend)))
 
 (defun simplex-backend-nodes (backend)
   "The relaxations the last solve on BACKEND solved to an answer: the nodes
-of its search, the root included. 0 before the first solve.
-
-0.2.0 contract stub: nothing counts the nodes yet."
+of its search, the root included. A node cut short by the budget is not
+counted. 0 before the first solve."
   (check-type backend simplex-backend)
   (backend-nodes backend))
 
