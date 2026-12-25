@@ -30,7 +30,8 @@
                (:file "search")
                (:file "limits")
                (:file "region")
-               (:file "region-cost"))
+               (:file "region-cost")
+               (:file "region-budget"))
   :perform (test-op (o c)
                     (unless (symbol-call :optimize-backend-simplex/tests
                                          :run-with-simplex)
