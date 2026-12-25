@@ -84,7 +84,9 @@ same feasible dictionary.
 3. **The statistics are of the last call** on the backend: a solve or an operation. After `project` they
    are those of the last question the elimination asked. They are set also when a handler leaves the
    operation, as for a solve.
-4. **Budget: one count over the operation.** `budget` is the number of iterations the whole operation may
+4. **Superseded in 0.4.0** by the owner's decision of 2026-12-25 (#10): the budget is given to each
+   optimisation anew, charged with the feasibility pivots it shares, so an operation needs
+   `max(Cmin, Cmax)`. As sealed for 0.3.0: **Budget: one count over the operation.** `budget` is the number of iterations the whole operation may
    take, not an allowance given to each optimisation anew. Before the iteration that would pass it,
    `signal-budget-exceeded` with the caller's budget; `(store-value n)` allows `n` more and the operation
    goes on **in place**: same answer, same evidence, same totals as without a budget. Unhandled: `nil,
