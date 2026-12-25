@@ -24,7 +24,19 @@
   ((statistics :initform (list :iterations 0 :pivots 0)
                :type list
                :accessor backend-statistics
-               :documentation "(:iterations n :pivots n) of the last solve."))
+               :documentation "(:iterations n :pivots n) of the last solve.")
+   (nodes :initform 0
+          :type (integer 0)
+          :accessor backend-nodes
+          :documentation "The relaxations solved by the last solve.")
+   (node-limit :initarg :node-limit
+               :initform nil
+               :reader simplex-backend-node-limit
+               :documentation "NIL, or the most relaxations one solve may solve.")
+   (time-limit :initarg :time-limit
+               :initform nil
+               :reader simplex-backend-time-limit
+               :documentation "NIL, or the seconds one solve may take."))
   (:documentation "Exact rational simplex for linear problems: no floats, no
 tolerance. Terminates on degenerate problems; returns duals and a
 certificate with every :OPTIMAL answer, Farkas multipliers with every
@@ -317,6 +329,14 @@ An iteration is one pass of the simplex loop, the budget's step; a pivot is
 a change of basis. Both are 0 before the first solve. A fresh list."
   (check-type backend simplex-backend)
   (copy-list (backend-statistics backend)))
+
+(defun simplex-backend-nodes (backend)
+  "The relaxations the last solve on BACKEND solved to an answer: the nodes
+of its search, the root included. 0 before the first solve.
+
+0.2.0 contract stub: nothing counts the nodes yet."
+  (check-type backend simplex-backend)
+  (backend-nodes backend))
 
 ;;; Loading the system makes the simplex the default backend, unless the
 ;;; caller or another backend system set one first.
