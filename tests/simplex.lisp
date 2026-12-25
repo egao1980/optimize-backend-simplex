@@ -29,7 +29,7 @@ that CHECK-CERTIFICATE accepts."
 
 (deftest capabilities
   (ok (equal (backend-capabilities (make-instance 'simplex-backend))
-             '(:linear :integer :exact :duals :certificate))))
+             '(:linear :integer :exact :duals :certificate :bounds))))
 
 (deftest loading-sets-the-default-backend
   ;; *OPTIMIZE-BACKEND* was NIL when the system was loaded
